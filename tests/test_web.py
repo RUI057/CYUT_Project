@@ -1,4 +1,4 @@
-"""網頁 API：狀態、刪詞、設定保存與恢復預設、手語字典、首頁。不開攝影機、不載入語言模型。"""
+"""網頁 API：狀態、刪詞、翻譯紀錄刪除、設定保存與恢復預設、手語字典、首頁。不開攝影機、不載入語言模型。"""
 import json
 import os
 import queue
@@ -17,6 +17,7 @@ class WebApiTests(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp()
         web.SETTINGS_PATH = os.path.join(cls.tmp, "web_settings.json")
+        web.RECORDS_PATH = os.path.join(cls.tmp, "records.json")   # 別動到真正的翻譯紀錄
         cls.client = TestClient(web.app)          # 不用 with → 不跑 lifespan（不開執行緒、不預熱模型）
 
     def setUp(self):
@@ -104,6 +105,33 @@ class WebApiTests(unittest.TestCase):
 
     def test_speak_nothing(self):
         self.assertFalse(self.client.post("/speak").json()["ok"])   # 沒有句子也沒給文字
+
+
+    def _seed_history(self):
+        rows = [{"time": f"10:00:0{i}", "words": ["我"], "sentence": f"句子{i}", "backend": "測試"}
+                for i in range(3)]
+        for r in rows:
+            web.append_history(r)
+        with web.HUB.lock:
+            web.HUB.history = web.load_history()          # 新的在前：句子2、句子1、句子0
+
+    def test_history_remove(self):
+        self._seed_history()
+        # 時間或句子對不上（畫面還沒更新）就不刪
+        self.assertFalse(self.client.post("/history/remove",
+                         json={"index": 0, "time": "10:00:00", "sentence": "句子0"}).json()["ok"])
+        self.assertTrue(self.client.post("/history/remove",
+                        json={"index": 1, "time": "10:00:01", "sentence": "句子1"}).json()["ok"])
+        self.assertEqual([r["sentence"] for r in web.HUB.history], ["句子2", "句子0"])
+        self.assertEqual([r["sentence"] for r in web.load_history()], ["句子2", "句子0"])   # 檔案也刪了
+        self.assertFalse(self.client.post("/history/remove", json={"index": 5}).json()["ok"])
+
+    def test_history_clear(self):
+        self._seed_history()
+        self.assertTrue(self.client.post("/history/clear").json()["ok"])
+        self.assertEqual(web.HUB.history, [])
+        self.assertEqual(web.load_history(), [])
+        self.assertEqual(self.client.get("/state").json()["history"], [])
 
 
 if __name__ == "__main__":

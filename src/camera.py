@@ -1,6 +1,6 @@
 """攝影機端手語辨識：載入 LSTM 模型、即時推理、穩定確認。
 
-架構與 train_model.py 一致（雙向 LSTM + mean/max 池化），
+架構與 train_model.py 一致（model.pkl 的 arch：lstm 或 convlstm；可能是多個模型的集成），
 特徵抽取與尺度正規化共用 src/features，確保訓練/推理一致。
 特徵只有雙手 126 維（臉部特徵已於 2026-10 整個拿掉）。
 舊模型（2026-10 以前訓練）輸入是 162 維：後 36 維是補零的臉部，載入時照舊補零，
@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src.features import (extract_two_hands, to_model_input, FEAT_DIM,
                           clean_hand_tracks, hand_motion, MOTION_THRESH,
                           MP_HANDS_KWARGS)
-from src.model import GestureLSTM
+from src.model import build_model
 
 mp_hands = mp.solutions.hands
 mp_draw  = mp.solutions.drawing_utils
@@ -37,7 +37,8 @@ else:
 # 用本檔位置找模型，不依賴「從哪個資料夾啟動」（否則從別處啟動會誤報找不到模型）
 MODEL_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                           "data", "model.pkl")
-_model = None
+_model = None      # 模型清單（集成時多個，推理取機率平均）；None = 沒有可用的模型
+_use_vel = False   # 由 model.pkl 的 use_velocity 決定：輸入加上每幀速度（2026-11 起的模型）
 _classes = []
 _seq_len = 30
 _clean_tracks = False  # 由 model.pkl 的 clean_tracks 決定；舊模型訓練時沒濾波就不濾
@@ -56,22 +57,24 @@ try:
     _in_dim = _payload["feat_dim"]
     _motion_thr = _payload.get("motion_thresh", {})
     _conf_thr = _payload.get("conf_thresh")
+    _use_vel = _payload.get("use_velocity", False)
+    _arch = _payload.get("arch", "lstm")
     # 臉部／位置特徵已拿掉：用它們訓練出來的模型（use_face / use_loc 為 True）沒法再餵資料
     if _payload.get("use_face") or _payload.get("use_loc") or _in_dim < FEAT_DIM:
         print(f"[警告] 這個模型用了臉部／位置特徵（輸入 {_in_dim} 維），目前已不支援，"
               f"請重新執行 train_model.py 再啟動。")
     else:
-        _net = GestureLSTM(
-            feat_dim=_in_dim,
-            hidden=_payload.get("hidden", 128),
-            num_layers=_payload.get("num_layers", 2),
-            num_classes=len(_classes),
-        )
-        _net.load_state_dict(_payload["model_state"])
-        _net.to(_device)
-        _net.eval()
-        _model = _net
-        print(f"[模型] 載入成功  裝置：{_device}  輸入 {_in_dim} 維"
+        _nets = []
+        for st in _payload.get("model_states") or [_payload["model_state"]]:
+            _net = build_model(_arch, _in_dim, len(_classes),
+                               hidden=_payload.get("hidden", 128),
+                               num_layers=_payload.get("num_layers", 2))
+            _net.load_state_dict(st)
+            _net.to(_device)
+            _net.eval()
+            _nets.append(_net)
+        _model = _nets
+        print(f"[模型] 載入成功  {_arch} × {len(_nets)}  裝置：{_device}  輸入 {_in_dim} 維"
               f"  手部濾波：{'啟用' if _clean_tracks else '停用'}"
               f"  詞彙：{_classes}")
 except FileNotFoundError:
@@ -165,12 +168,13 @@ class SignRecognizer:
                 # 濾波會降低動作量，先濾可能把小動作的手勢（如謝謝）擋掉
                 if _clean_tracks:
                     arr = clean_hand_tracks(arr)
-                feat = to_model_input(arr)
+                feat = to_model_input(arr, _use_vel)
                 if _in_dim > feat.shape[1]:         # 舊模型：後面是補零的臉部欄位
                     feat = np.pad(feat, ((0, 0), (0, _in_dim - feat.shape[1])))
                 x = torch.tensor(feat, dtype=torch.float32).unsqueeze(0).to(_device)
                 with torch.no_grad():
-                    proba = torch.softmax(_model(x), dim=1)[0]
+                    # 集成：各模型機率平均（信心門檻也是用平均後的機率校準的）
+                    proba = torch.stack([torch.softmax(m(x), dim=1)[0] for m in _model]).mean(0)
                 conf, idx = proba.max(0)
                 word = _classes[idx.item()]
                 k = min(TOP_K, len(_classes))

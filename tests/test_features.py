@@ -18,6 +18,26 @@ class FeatureTests(unittest.TestCase):
             self.assertEqual(F.clean_hand_tracks(a).shape, (30, F.FEAT_DIM))
             self.assertEqual(F.augment_sequence(a, self.rng).shape, (30, F.FEAT_DIM))
 
+    def test_velocity_input(self):
+        a = self.rng.normal(size=(30, 126)).astype(np.float32)
+        a[:10, 63:] = 0                                         # 右手前 10 幀沒出現
+        x = F.to_model_input(a, use_velocity=True)
+        self.assertEqual(x.shape, (30, 2 * F.FEAT_DIM))
+        np.testing.assert_allclose(x[:, :126], F.to_model_input(a))
+        self.assertEqual(np.abs(x[0, 126:]).sum(), 0)           # 第 0 幀沒有前一幀
+        self.assertEqual(np.abs(x[:11, 126 + 63:]).sum(), 0)    # 手剛出現那幀不算動作
+        self.assertGreater(np.abs(x[11:, 126 + 63:]).sum(), 0)
+
+    def test_models_build_and_run(self):
+        import torch
+        from src.model import build_model, ARCHS
+        for arch in ARCHS:
+            m = build_model(arch, 252, 7).eval()
+            with torch.no_grad():
+                self.assertEqual(tuple(m(torch.zeros(1, 30, 252)).shape), (1, 7))
+        with self.assertRaises(ValueError):
+            build_model("nope", 126, 3)
+
     def test_too_narrow_is_rejected(self):
         with self.assertRaises(ValueError):
             F.hands_only(np.zeros((30, 100)))

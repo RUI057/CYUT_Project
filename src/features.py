@@ -190,9 +190,35 @@ def normalize_sequence(seq):
     return out
 
 
-def to_model_input(seq):
-    """raw 特徵 → 模型輸入 (T, FEAT_DIM)。訓練與推理共用這個入口。"""
-    return normalize_sequence(seq)
+# 速度特徵的放大倍數：相鄰幀差值比座標小一個數量級，放大後與座標同尺度，模型才看得到
+VEL_SCALE = 3.0
+
+
+def velocity(x):
+    """正規化後的序列 (T, 126) → 每幀相對前一幀的變化 (T, 126)，第 0 幀為 0。
+
+    手在這一幀或前一幀沒偵測到時，那隻手的速度記 0，避免「手出現／消失」被當成超大動作。
+    """
+    present = np.stack([np.abs(x[:, :HAND_DIM]).sum(1) > 1e-6,
+                        np.abs(x[:, HAND_DIM:HANDS_DIM]).sum(1) > 1e-6], 1)
+    v = np.zeros_like(x)
+    v[1:] = x[1:] - x[:-1]
+    ok = present[1:] & present[:-1]
+    v[1:, :HAND_DIM] *= ok[:, :1]
+    v[1:, HAND_DIM:HANDS_DIM] *= ok[:, 1:]
+    return v * VEL_SCALE
+
+
+def to_model_input(seq, use_velocity=False):
+    """raw 特徵 → 模型輸入。訓練與推理共用這個入口。
+
+    use_velocity=False：(T, 126)，舊模型；True：(T, 252) = 座標 + 速度（2026-11 起的模型）。
+    2026-11-26 對照實驗（全資料、與 train_model.py 同切分、30 輪）：加速度 73.8% → 75.8%。
+    """
+    x = normalize_sequence(seq)
+    if use_velocity:
+        x = np.concatenate([x, velocity(x)], axis=1)
+    return x
 
 
 def _time_warp(seq, rng):

@@ -16,20 +16,6 @@ def get_all_labels() -> list[str]:
     vocab = load_vocab()
     return [label for group in vocab["groups"] for label in group["labels"]]
 
-def get_labels_by_priority(priority: str) -> list[str]:
-    """依優先度篩選，priority = '高' / '中' / '低'"""
-    vocab = load_vocab()
-    return [
-        label
-        for group in vocab["groups"]
-        if group["priority"] == priority
-        for label in group["labels"]
-    ]
-
-def get_group_names() -> list[str]:
-    """取得所有分組名稱"""
-    return [g["name"] for g in load_vocab()["groups"]]
-
 def get_hint(label: str) -> str:
     """取得詞彙的比法提示（data/hints.json）；沒有該詞或檔案不存在時回傳空字串"""
     global _hints_cache

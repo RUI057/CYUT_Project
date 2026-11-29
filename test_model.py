@@ -1,6 +1,6 @@
 """即時辨識測試（OpenCV 視窗）。
 
-辨識邏輯共用 src/camera.SignRecognizer（與網頁 app.py 同一套），
+辨識邏輯共用 src/camera.SignRecognizer（與翻譯網頁 web.py 同一套），
 本檔只負責畫面顯示與按鍵操作。
 """
 import os
@@ -24,7 +24,7 @@ if not camera.is_ready():
 
 print(f"[OK] 詞彙：{camera.get_classes()}")
 
-rec = camera.SignRecognizer()   # 預設門檻，與 app.py 一致
+rec = camera.SignRecognizer()   # 預設門檻，與 web.py 一致
 
 font_large  = get_font(44)
 font_medium = get_font(28)

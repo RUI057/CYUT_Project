@@ -247,10 +247,6 @@ def polish(words):
     return "、".join(words), BACKEND_NAMES["off"]
 
 
-def polish_sentence(words) -> str:
-    return polish(words)[0]
-
-
 def warmup():
     """預先在背景載入本機模型（本機後端才需要）。"""
     if "local" in _order():

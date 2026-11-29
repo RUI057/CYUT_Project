@@ -90,7 +90,7 @@ for label in labels:
 
     # 整場掉手 = 比法差異：同詞同場次若 ≥80% 都被判掉手，那是錄製者用了不同的比法
     # （例如其他人雙手、他單手），不是每筆都壞。改成彙總一行，別讓人照清單整批刪掉。
-    by_ses, drop_in = defaultdict(list), defaultdict(list)
+    by_ses = defaultdict(list)
     for f, _a, _b, _m in metas:
         m = _SESSION_RE.match(f.stem)
         if m:
@@ -123,10 +123,8 @@ for label in labels:
 # ── 報告 ──────────────────────────────────────
 print(f"{'詞彙':<8}{'筆數':>5}{'雙手':>5}{'空':>4}{'靜止':>5}{'掉手':>5}{'離群':>5}{'異法':>5}")
 print("-" * 46)
-total_bad = 0
 for label, s in per_word.items():
     bad = s["empty"] + s["static"] + s["dropout"] + s["outlier"]
-    total_bad += bad
     mark = " ←" if bad else ""
     print(f"{label:<8}{s['n']:>5}{'是' if s['two_hand'] else '　':>5}"
           f"{s['empty']:>4}{s['static']:>5}{s['dropout']:>5}{s['outlier']:>5}{s['variant']:>5}{mark}")

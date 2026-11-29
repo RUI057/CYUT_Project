@@ -1,7 +1,6 @@
 """共用訓練工具：資料載入、Dataset、交叉驗證、評估。
 
-train_model.py 與 compare_models.py 都用這裡的函式，確保不同模型
-在「完全相同的資料、切分、增強、正規化」下比較，A/B 才公平。
+train_model.py 用這裡的函式做 session-aware 交叉驗證與最終訓練。
 模型以 factory（無參數、回傳已在 DEVICE 上的 nn.Module）傳入。
 """
 import re
@@ -17,6 +16,7 @@ from sklearn.preprocessing import LabelEncoder
 from sklearn.metrics import classification_report, confusion_matrix
 
 from src.vocab import get_all_labels
+from src.model import build_model
 from src.features import (augment_sequence, hands_only, to_model_input,
                           clean_hand_tracks, hand_motion, class_motion_thresholds,
                           VALID_DIMS)
@@ -145,10 +145,11 @@ def motion_thresholds(classes):
 # ── Dataset ───────────────────────────────────
 class GestureDataset(Dataset):
     """X 保持 raw；訓練時即時增強，所有資料餵模型前才做尺度正規化。"""
-    def __init__(self, X, y, augment=False, seed=0):
+    def __init__(self, X, y, augment=False, seed=0, use_velocity=False):
         self.X = X
         self.y = y
         self.augment = augment
+        self.use_velocity = use_velocity
         self.rng = np.random.default_rng(seed)
 
     def __len__(self):
@@ -158,7 +159,7 @@ class GestureDataset(Dataset):
         seq = self.X[i]
         if self.augment:
             seq = augment_sequence(seq, self.rng)
-        seq = to_model_input(seq)
+        seq = to_model_input(seq, self.use_velocity)
         return (torch.tensor(seq, dtype=torch.float32),
                 torch.tensor(self.y[i], dtype=torch.long))
 
@@ -249,16 +250,23 @@ def calibrate_conf_thresh(proba, y_true, target=CONF_TARGET_PRECISION, floor=CON
 
 def cross_validate(model_factory, X, y, groups, n_class,
                    n_folds=N_FOLDS, epochs=EPOCHS, log_prefix="",
-                   return_proba=False):
+                   return_proba=False, use_velocity=False, seed=0):
     """StratifiedGroupKFold 交叉驗證；回傳 (fold_accs, agg_true, agg_pred)，
-    return_proba=True 時多回傳每筆驗證資料的預測機率（給信心門檻校準）。"""
+    return_proba=True 時多回傳每筆驗證資料的預測機率（給信心門檻校準）與所屬折號。
+
+    切分固定（random_state=42），seed 只影響權重初始化與增強：集成的每個模型換 seed，
+    驗證的仍是同一批資料，機率才能逐筆平均。
+    agg_* 依驗證順序排列（各折依序接起來），不是原始資料順序。"""
     sgkf = StratifiedGroupKFold(n_splits=n_folds, shuffle=True, random_state=42)
-    fold_accs, agg_true, agg_pred, agg_proba = [], [], [], []
+    fold_accs, agg_true, agg_pred, agg_proba, agg_fold = [], [], [], [], []
 
     for k, (tr_idx, va_idx) in enumerate(sgkf.split(X, y, groups), 1):
-        tr = DataLoader(GestureDataset(X[tr_idx], y[tr_idx], augment=True, seed=k),
+        torch.manual_seed(seed * 100 + k)
+        tr = DataLoader(GestureDataset(X[tr_idx], y[tr_idx], augment=True, seed=seed * 100 + k,
+                                       use_velocity=use_velocity),
                         batch_size=BATCH, shuffle=True)
-        va = DataLoader(GestureDataset(X[va_idx], y[va_idx], augment=False),
+        va = DataLoader(GestureDataset(X[va_idx], y[va_idx], augment=False,
+                                       use_velocity=use_velocity),
                         batch_size=BATCH)
         model = model_factory()
         state, acc = run_epochs(model, tr, va, y[tr_idx], n_class,
@@ -266,17 +274,20 @@ def cross_validate(model_factory, X, y, groups, n_class,
         model.load_state_dict(state)
         p, t, pr = predict(model, va, return_proba=True)
         agg_pred.extend(p); agg_true.extend(t); agg_proba.append(pr)
+        agg_fold.extend([k] * len(t))
         fold_accs.append(acc)
         print(f"{log_prefix}[fold {k}] 最佳驗證準確率：{acc:.1%}")
 
     if return_proba:
-        return fold_accs, agg_true, agg_pred, np.concatenate(agg_proba)
+        return fold_accs, agg_true, agg_pred, np.concatenate(agg_proba), np.array(agg_fold)
     return fold_accs, agg_true, agg_pred
 
 
-def train_full(model_factory, X, y, n_class, epochs=EPOCHS, log_prefix="[final] "):
+def train_full(model_factory, X, y, n_class, epochs=EPOCHS, log_prefix="[final] ",
+               use_velocity=False, seed=0):
     """用全部資料訓練最終模型，回傳 state_dict（cpu）。"""
-    loader = DataLoader(GestureDataset(X, y, augment=True, seed=0),
+    torch.manual_seed(seed)
+    loader = DataLoader(GestureDataset(X, y, augment=True, seed=seed, use_velocity=use_velocity),
                         batch_size=BATCH, shuffle=True)
     model = model_factory()
     state, _ = run_epochs(model, loader, None, y, n_class,
@@ -303,3 +314,32 @@ def full_report(agg_true, agg_pred, classes):
     text = classification_report(agg_true, agg_pred, target_names=classes, zero_division=0)
     print(text)
     return text
+
+
+def ensemble_member(job):
+    """訓練集成裡的一個模型（可在子行程執行）：交叉驗證（可略）＋全資料最終模型。
+
+    job = dict(X, y, groups, n_class, arch, in_dim, use_velocity, epochs, folds, seed, do_cv)
+    回傳 dict(state, [proba, true, fold])；proba 依 cross_validate 的驗證順序。
+    多個模型平行跑：每個行程的瓶頸是 CPU 上的資料增強，MPS 很少滿載，
+    2026-11-26 實測 5 個訓練同時跑，每個只慢約 1 成。
+    """
+    # 子行程的輸出導到檔案時是整塊緩衝，結束前看不到進度 → 改成逐行輸出
+    import sys
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
+    j = job
+    factory =lambda: build_model(j["arch"], j["in_dim"], j["n_class"]).to(DEVICE)
+    tag = f"[模型 {j['seed'] + 1}] "
+    out = {}
+    if j["do_cv"]:
+        _, t, _, pr, fold = cross_validate(
+            factory, j["X"], j["y"], j["groups"], j["n_class"], n_folds=j["folds"],
+            epochs=j["epochs"], return_proba=True, use_velocity=j["use_velocity"],
+            seed=j["seed"], log_prefix=tag)
+        out.update(proba=pr, true=np.asarray(t), fold=fold)
+    out["state"] = train_full(factory, j["X"], j["y"], j["n_class"], epochs=j["epochs"],
+                              use_velocity=j["use_velocity"], seed=j["seed"],
+                              log_prefix=f"{tag}[final] ")
+    print(f"{tag}完成", flush=True)
+    return out

@@ -82,9 +82,19 @@ def load_history():
 
 
 def append_history(record):
-    os.makedirs("history", exist_ok=True)
+    os.makedirs(os.path.dirname(RECORDS_PATH) or ".", exist_ok=True)
     with open(RECORDS_PATH, "a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def save_history(rows):
+    """整份重寫（刪紀錄用）。rows 是新的在前，檔案裡是舊的在前；先寫暫存檔再換掉，寫到一半不會壞檔。"""
+    os.makedirs(os.path.dirname(RECORDS_PATH) or ".", exist_ok=True)
+    tmp = RECORDS_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        for rec in reversed(rows):
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    os.replace(tmp, RECORDS_PATH)
 
 
 def placeholder_jpeg(text, sub=""):
@@ -337,13 +347,12 @@ def worker_loop(hub: Hub):
                 audio = synthesize(sentence) if sentence else None
                 record = {"time": datetime.now().strftime("%H:%M:%S"),
                           "words": payload, "sentence": sentence, "backend": backend}
-                if sentence:
-                    append_history(record)
                 with hub.lock:
                     hub.sentence, hub.sentence_by = sentence, backend
                     hub.audio = audio
                     hub.audio_seq += 1
-                    if sentence:
+                    if sentence:                    # 和刪紀錄同一把 lock，檔案與記憶體才不會互相蓋掉
+                        append_history(record)
                         hub.history.insert(0, record)
             elif kind == "speak":
                 audio = synthesize(payload) if payload else None
@@ -502,6 +511,34 @@ async def pop_word():
     return {"ok": ok}
 
 
+class HistoryReq(BaseModel):
+    index: int
+    time: str = ""          # 連同時間與句子一起比對，畫面還沒更新時才不會刪錯筆
+    sentence: str = ""
+
+
+@app.post("/history/remove")
+async def remove_history(req: HistoryReq):
+    """刪掉翻譯紀錄的某一筆（紀錄列上的 ×）。"""
+    with HUB.lock:
+        h = HUB.history
+        ok = (0 <= req.index < len(h) and h[req.index].get("time") == req.time
+              and h[req.index].get("sentence") == req.sentence)
+        if ok:
+            del h[req.index]
+            save_history(h)
+    return {"ok": ok}
+
+
+@app.post("/history/clear")
+async def clear_history():
+    """清空所有翻譯紀錄。"""
+    with HUB.lock:
+        HUB.history = []
+        save_history([])
+    return {"ok": True}
+
+
 class Settings(BaseModel):
     conf_thresh: float | None = None
     confirm_frames: int | None = None
@@ -558,7 +595,8 @@ PAGE = r"""<!DOCTYPE html>
 <style>
   :root {
     --bg:#0d1017; --panel:#151a23; --panel2:#1b2130; --line:#283042; --fg:#e8ebf2;
-    --muted:#9aa4b6; --dim:#6b7488; --accent:#3b82f6; --accent2:#2563eb;
+    --muted:#a6afc0; --dim:#8791a5; --accent:#2563eb; --accent2:#1d4ed8; --focus:#93c5fd;
+    color-scheme:dark;
     --ok:#22c55e; --warn:#f59e0b; --bad:#ef4444; --radius:14px;
   }
   * { box-sizing:border-box; }
@@ -567,24 +605,29 @@ PAGE = r"""<!DOCTYPE html>
          font-family:-apple-system,BlinkMacSystemFont,"PingFang TC","Noto Sans TC","Microsoft JhengHei",sans-serif;
          -webkit-font-smoothing:antialiased; display:flex; flex-direction:column; }
   button { font:inherit; color:inherit; }
+  .ic { width:1em; height:1em; flex:none; fill:none; stroke:currentColor; stroke-width:2.2;
+        stroke-linecap:round; stroke-linejoin:round; vertical-align:-.125em; }
+  .ic.fill { fill:currentColor; stroke:none; }
   kbd { font:11px ui-monospace,SFMono-Regular,Menlo,monospace; color:var(--muted);
         border:1px solid var(--line); border-bottom-width:2px; border-radius:5px; padding:1px 5px; margin-left:6px; }
 
+  /* 瀏覽器預設的那些面：焦點環、選取色、捲軸、按下狀態，也要屬於這個設計 */
+  :focus-visible { outline:2px solid var(--focus); outline-offset:2px; }
+  ::selection { background:rgba(59,130,246,.5); color:#fff; }
+  .hist, .dict { scrollbar-width:thin; scrollbar-color:#3a4358 transparent; }
+  .btn:active:not(:disabled), .dw:active, .tabs button:active, .hrow button:active { transform:translateY(1px); }
+  @media (prefers-reduced-motion:reduce) {
+    *, *::before, *::after { transition-duration:.01ms !important; animation-duration:.01ms !important; }
+  }
+
   /* 頂部 */
   .top { display:flex; align-items:center; gap:16px; padding:12px 22px; border-bottom:1px solid var(--line);
-         background:rgba(13,16,23,.9); position:sticky; top:0; z-index:5; backdrop-filter:blur(8px); flex-wrap:wrap; }
+         background:var(--bg); position:sticky; top:0; z-index:5; flex-wrap:wrap; }
   .brand { display:flex; align-items:center; gap:12px; margin-right:auto; }
   .logo { width:38px; height:38px; border-radius:11px; display:grid; place-items:center; font-weight:700; font-size:20px;
-          background:linear-gradient(135deg,#3b82f6,#8b5cf6); box-shadow:0 4px 14px rgba(59,130,246,.35); }
+          background:var(--accent); }
   .brand h1 { margin:0; font-size:18px; letter-spacing:.5px; }
   .brand p { margin:2px 0 0; font-size:12px; color:var(--muted); }
-  .pills { display:flex; gap:8px; flex-wrap:wrap; }
-  .pill { display:flex; align-items:center; gap:6px; font-size:12px; color:var(--muted); background:var(--panel);
-          border:1px solid var(--line); border-radius:999px; padding:5px 11px; white-space:nowrap; }
-  .pill i { width:7px; height:7px; border-radius:50%; background:var(--dim); }
-  .pill.ok i { background:var(--ok); } .pill.warn i { background:var(--warn); } .pill.bad i { background:var(--bad); }
-  .ghost { background:transparent; border:1px solid var(--line); border-radius:9px; padding:7px 12px; cursor:pointer; font-size:13px; }
-  .ghost:hover { border-color:var(--accent); }
 
   .banner { margin:14px 22px 0; padding:12px 16px; border-radius:10px; background:rgba(245,158,11,.12);
             border:1px solid rgba(245,158,11,.4); color:#fcd34d; font-size:14px; }
@@ -600,10 +643,10 @@ PAGE = r"""<!DOCTYPE html>
   .hud { position:absolute; left:0; right:0; bottom:0; padding:18px; display:flex; flex-direction:column; gap:10px;
          background:linear-gradient(transparent, rgba(0,0,0,.75)); pointer-events:none; }
   .hint { align-self:flex-start; font-size:20px; font-weight:600; padding:8px 16px; border-radius:12px;
-          background:rgba(15,18,26,.78); border:1px solid rgba(255,255,255,.08); transition:all .2s; }
+          background:rgba(15,18,26,.78); border:1px solid rgba(255,255,255,.08); transition:background-color .2s, color .2s; }
   .hint:empty { display:none; }
   .hint.ok { background:rgba(34,197,94,.9); color:#04140a; border-color:transparent; }
-  .hint.busy { background:rgba(59,130,246,.85); border-color:transparent; }
+  .hint.busy { background:var(--accent); color:#fff; border-color:transparent; }
   .live { display:none; gap:12px; align-items:center; }
   .live.on { display:flex; }
   .live b { font-size:26px; min-width:3em; }
@@ -621,29 +664,34 @@ PAGE = r"""<!DOCTYPE html>
   .btn:disabled { opacity:.38; cursor:default; }
   .btn.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
   .btn.primary:hover:not(:disabled) { background:var(--accent2); }
-  .btn.primary kbd { color:#dbeafe; border-color:rgba(255,255,255,.35); }
+  .btn.primary kbd { color:#eff6ff; border-color:rgba(255,255,255,.35); }
   .btn.big { padding:13px 22px; font-size:16px; font-weight:600; }
   .btn.on { background:#1f2937; border-color:var(--bad); }
 
   /* 側欄 */
   .side { display:flex; flex-direction:column; gap:16px; min-width:0; }
-  .card { background:var(--panel); border:1px solid var(--line); border-radius:var(--radius); padding:16px; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:var(--radius); padding:16px;
+          container-type:inline-size; }
   .card h2 { margin:0 0 4px; font-size:15px; }
   .card .sub { color:var(--dim); font-size:12px; margin:0 0 12px; }
   .chips { display:flex; flex-wrap:wrap; gap:8px; min-height:38px; align-items:center; }
   .chip { display:inline-flex; align-items:center; gap:4px; background:rgba(59,130,246,.16); color:#cfe0ff;
           border:1px solid rgba(59,130,246,.45); padding:6px 6px 6px 13px; border-radius:999px; font-size:17px; }
-  .chip button { border:0; background:transparent; color:#93b4f5; cursor:pointer; font-size:15px; line-height:1;
-                 width:22px; height:22px; border-radius:50%; }
+  .chip button { border:0; background:transparent; color:#93b4f5; cursor:pointer; font-size:14px; line-height:1;
+                 width:24px; height:24px; border-radius:50%; position:relative; display:grid; place-items:center; }
+  .chip button::after { content:''; position:absolute; inset:-8px; }   /* 外觀不變，點擊區擴大到 40px */
   .chip button:hover { background:rgba(255,255,255,.12); color:#fff; }
   .empty { color:var(--dim); font-size:14px; }
-  .sentence { font-size:26px; line-height:1.45; margin:16px 0 4px; min-height:38px; font-weight:600; }
+  .sentence { font-size:clamp(26px, 2.1vw, 34px); line-height:1.45; margin:16px 0 4px; min-height:38px; font-weight:600;
+              text-wrap:balance; }
   .sentence.placeholder { font-size:15px; color:var(--dim); font-weight:400; }
   .by { color:var(--dim); font-size:12px; min-height:16px; }
   .actions { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; margin-top:14px; }
   .actions .btn { padding:10px 6px; font-size:13px; }
   .actions kbd { display:none; }
   @media (min-width:1280px) { .actions kbd { display:inline; } }
+  /* 依「卡片本身」的寬度排版，不是依視窗：側欄卡片 <460px 時 4 顆並排（1280px 起還多一個快捷鍵提示）會把「刪最後一詞」擠成兩行 */
+  @container (max-width:460px) { .actions { grid-template-columns:repeat(2,1fr); } .actions .btn { padding:12px 8px; font-size:14px; } }
 
   .tabs { display:flex; gap:4px; margin:-4px 0 12px; border-bottom:1px solid var(--line); }
   .tabs button { background:none; border:0; padding:8px 12px; cursor:pointer; color:var(--muted); font-size:14px;
@@ -651,12 +699,19 @@ PAGE = r"""<!DOCTYPE html>
   .tabs button.on { color:var(--fg); border-bottom-color:var(--accent); }
   .pane { display:none; } .pane.on { display:block; }
   .hist { max-height:300px; overflow:auto; display:flex; flex-direction:column; gap:2px; }
-  .hrow { display:grid; grid-template-columns:auto 1fr auto; gap:10px; align-items:center; padding:8px 4px;
+  .hrow { display:grid; grid-template-columns:auto 1fr auto auto; gap:8px; align-items:center; padding:8px 4px;
           border-bottom:1px solid var(--line); font-size:14px; }
   .hrow time { color:var(--dim); font-size:12px; font-variant-numeric:tabular-nums; }
   .hrow small { display:block; color:var(--dim); font-size:12px; margin-top:2px; }
-  .hrow button { border:1px solid var(--line); background:none; border-radius:8px; padding:4px 9px; cursor:pointer; font-size:12px; color:var(--muted); }
+  .hrow button { border:1px solid var(--line); background:none; border-radius:8px; padding:4px 10px; cursor:pointer; font-size:12px;
+                 color:var(--muted); min-height:34px; display:inline-flex; align-items:center; gap:5px; }
   .hrow button:hover { color:var(--fg); border-color:var(--accent); }
+  .hrow button.del { padding:4px 8px; }
+  .hrow button.del:hover, .histbar button:hover { color:var(--bad); border-color:var(--bad); }
+  .histbar { display:none; justify-content:flex-end; margin-bottom:6px; }
+  .histbar.on { display:flex; }
+  .histbar button { border:1px solid var(--line); background:none; border-radius:8px; padding:4px 10px; cursor:pointer;
+                    font-size:12px; color:var(--muted); min-height:30px; }
   .search { width:100%; padding:9px 12px; border-radius:9px; border:1px solid var(--line); background:var(--panel2);
             color:var(--fg); font-size:14px; margin-bottom:10px; }
   .dict { max-height:340px; overflow:auto; }
@@ -679,54 +734,40 @@ PAGE = r"""<!DOCTYPE html>
 
   footer { padding:14px 22px 18px; color:var(--dim); font-size:12px; display:flex; gap:14px; flex-wrap:wrap; justify-content:space-between; }
 
-  /* 展示模式：只留畫面與大字幕，適合投影或展場螢幕 */
-  .caption { display:none; }
-  body.present .top, body.present .side, body.present footer, body.present .banner, body.present .controls { display:none; }
-  body.present main { grid-template-columns:1fr; padding:16px; }
-  body.present .video { aspect-ratio:auto; height:calc(100vh - 210px); }
-  body.present .caption { display:block; text-align:center; font-size:46px; font-weight:700; line-height:1.3;
-                          padding:14px 20px; min-height:84px; }
-  body.present .caption small { display:block; font-size:22px; color:var(--muted); font-weight:500; margin-top:4px; }
-  body.present .hint { font-size:24px; }
-  .exitp { display:none; position:fixed; top:14px; right:16px; z-index:9; }
-  body.present .exitp { display:block; }
-
-  /* 說明視窗、提示訊息 */
-  .modal { position:fixed; inset:0; background:rgba(0,0,0,.6); display:none; place-items:center; z-index:20; padding:20px; }
-  .modal.on { display:grid; }
-  .dialog { background:var(--panel); border:1px solid var(--line); border-radius:18px; max-width:560px; width:100%;
-            padding:26px; box-shadow:0 20px 60px rgba(0,0,0,.5); max-height:90vh; overflow:auto; }
-  .dialog h2 { margin:0 0 6px; font-size:22px; }
-  .dialog > p { color:var(--muted); margin:0 0 18px; font-size:14px; }
-  .steps { display:flex; flex-direction:column; gap:12px; margin-bottom:18px; }
-  .step { display:flex; gap:14px; align-items:flex-start; }
-  .step b { flex:none; width:30px; height:30px; border-radius:50%; background:var(--accent); display:grid; place-items:center; }
-  .step div { font-size:15px; line-height:1.55; }
-  .step small { display:block; color:var(--dim); font-size:13px; }
-  .keys { display:grid; grid-template-columns:auto 1fr auto 1fr; gap:8px 10px; font-size:13px; color:var(--muted);
-          border-top:1px solid var(--line); padding-top:14px; margin-bottom:18px; align-items:center; }
-  .keys kbd { margin:0; justify-self:start; }
-  .privacy { font-size:12px; color:var(--dim); margin:0 0 18px; line-height:1.6; }
+  /* 提示訊息 */
   .toast { position:fixed; left:50%; bottom:28px; transform:translate(-50%,20px); opacity:0; pointer-events:none;
            background:#111827; border:1px solid var(--line); padding:11px 18px; border-radius:12px; font-size:14px;
-           transition:all .25s; z-index:30; max-width:90vw; }
+           transition:opacity .25s, transform .25s; z-index:30; max-width:90vw; }
   .toast.show { opacity:1; transform:translate(-50%,0); }
   .toast.bad { border-color:var(--bad); }
+
+  /* 觸控（手機、平板、展場觸控螢幕）：目標放大到 44px，鍵盤快捷鍵提示用不到 */
+  @media (pointer:coarse) {
+    .btn, .tabs button { min-height:44px; }
+    .hrow button { min-height:40px; }
+    .dw { padding:10px 13px; }
+    .chip button::after { inset:-10px; }
+    kbd { display:none !important; }
+  }
+  /* 小螢幕：HUD 不要蓋住攝影機畫面，按鈕排成 2×2 */
+  @media (max-width:600px) {
+    main { padding:14px 14px 18px; gap:16px; }
+    .top, footer { padding-left:14px; padding-right:14px; }
+    .cands { display:none; }
+    .hud { padding:10px; gap:6px; }
+    .hint { font-size:15px; padding:5px 12px; border-radius:10px; }
+    .live b { font-size:20px; }
+    .actions { grid-template-columns:repeat(2,1fr); }
+    .actions .btn { padding:12px 8px; font-size:14px; }
+  }
 </style>
 </head>
 <body>
 <header class="top">
   <div class="brand">
     <div class="logo">手</div>
-    <div><h1><!--APP--></h1><p>台灣手語 → 中文句子 → 語音</p></div>
+    <div><h1><!--APP--></h1><p>台灣手語</p></div>
   </div>
-  <div class="pills">
-    <span class="pill" id="pModel" title=""><i></i><span>辨識模型</span></span>
-    <span class="pill" id="pLlm" title=""><i></i><span>語義修正</span></span>
-    <span class="pill" id="pTts" title=""><i></i><span>朗讀</span></span>
-  </div>
-  <button class="ghost" data-act="present" title="全螢幕，只顯示畫面與大字幕">展示模式<kbd>F</kbd></button>
-  <button class="ghost" data-act="help">使用說明<kbd>?</kbd></button>
 </header>
 <!--WARN-->
 
@@ -740,10 +781,9 @@ PAGE = r"""<!DOCTYPE html>
         <div class="hint" id="hint"></div>
       </div>
     </div>
-    <div class="caption" id="caption"></div>
     <div class="controls">
       <button class="btn primary big" id="camBtn" data-act="cam">啟動攝影機<kbd>C</kbd></button>
-      <span class="camerr" id="camErr"></span>
+      <span class="camerr" id="camErr" role="alert"></span>
     </div>
   </section>
 
@@ -752,7 +792,7 @@ PAGE = r"""<!DOCTYPE html>
       <h2>這句話</h2>
       <p class="sub">一個詞比完稍停一下；整段比完把手放下，會自動翻譯並朗讀</p>
       <div class="chips" id="words"></div>
-      <div class="sentence placeholder" id="sent"></div>
+      <div class="sentence placeholder" id="sent" aria-live="polite"></div>
       <div class="by" id="by"></div>
       <div class="actions">
         <button class="btn primary" id="btnT" data-act="translate">翻譯<kbd>↵</kbd></button>
@@ -763,31 +803,34 @@ PAGE = r"""<!DOCTYPE html>
     </div>
 
     <div class="card">
-      <div class="tabs" id="tabs">
-        <button class="on" data-tab="hist">翻譯紀錄</button>
-        <button data-tab="dict">手語字典</button>
-        <button data-tab="set">設定</button>
+      <div class="tabs" id="tabs" role="tablist" aria-label="資訊面板">
+        <button class="on" role="tab" aria-selected="true" aria-controls="pane-hist" data-tab="hist">翻譯紀錄</button>
+        <button role="tab" aria-selected="false" aria-controls="pane-dict" data-tab="dict">手語字典</button>
+        <button role="tab" aria-selected="false" aria-controls="pane-set" data-tab="set">設定</button>
       </div>
-      <div class="pane on" id="pane-hist"><div class="hist" id="hist"></div></div>
-      <div class="pane" id="pane-dict">
-        <input class="search" id="q" placeholder="搜尋詞彙，例如：謝謝" autocomplete="off">
+      <div class="pane on" id="pane-hist" role="tabpanel">
+        <div class="histbar" id="histbar"><button data-act="clearHist">清除全部紀錄</button></div>
+        <div class="hist" id="hist"></div>
+      </div>
+      <div class="pane" id="pane-dict" role="tabpanel">
+        <input class="search" id="q" placeholder="搜尋詞彙，例如：謝謝" aria-label="搜尋詞彙" autocomplete="off">
         <p class="legend" id="legend"></p>
         <div class="dict" id="dict"></div>
       </div>
-      <div class="pane" id="pane-set">
+      <div class="pane" id="pane-set" role="tabpanel">
         <label class="switch"><input type="checkbox" id="autoSpeak">翻譯完自動朗讀</label>
         <div class="set">
-          <label>辨識嚴格度<span id="vc"></span></label>
+          <label for="sc">辨識嚴格度<span id="vc"></span></label>
           <p>越高越不容易認錯，但比較難觸發；預設值是訓練時依資料校準的</p>
           <input type="range" id="sc" min="0.3" max="1" step="0.005" data-key="conf_thresh">
         </div>
         <div class="set">
-          <label>確認速度（連續幾幀同一個詞）<span id="vf"></span></label>
+          <label for="sf">確認速度（連續幾幀同一個詞）<span id="vf"></span></label>
           <p>越少出詞越快，但比較容易誤判</p>
           <input type="range" id="sf" min="5" max="30" step="1" data-key="confirm_frames">
         </div>
         <div class="set">
-          <label>自動翻譯等待（手放下幾幀）<span id="vi"></span></label>
+          <label for="si">自動翻譯等待（手放下幾幀）<span id="vi"></span></label>
           <p>手離開畫面多久之後，把累積的詞翻成句子</p>
           <input type="range" id="si" min="10" max="60" step="5" data-key="idle_to_translate">
         </div>
@@ -803,40 +846,20 @@ PAGE = r"""<!DOCTYPE html>
   <span>攝影機畫面只在這台電腦上處理，不會上傳</span>
 </footer>
 
-<button class="btn exitp" data-act="present">離開展示模式<kbd>F</kbd></button>
-
-<div class="modal" id="guide">
-  <div class="dialog">
-    <h2>歡迎使用<!--APP--></h2>
-    <p>對著鏡頭比台灣手語，系統會即時辨識詞彙、組成通順的中文句子並念出來。</p>
-    <div class="steps">
-      <div class="step"><b>1</b><div>按「啟動攝影機」<small>上半身和雙手都要在畫面裡，光線越亮越好。第一次使用請允許瀏覽器與系統使用攝影機。</small></div></div>
-      <div class="step"><b>2</b><div>一個詞比完，稍停一下<small>畫面出現綠色的「✓ 詞」就代表認到了。認錯可以按詞旁邊的 ×，或按 ⌫ 刪掉最後一個。</small></div></div>
-      <div class="step"><b>3</b><div>整段比完，把手放下<small>系統會自動把詞組成句子並朗讀，也可以直接按「翻譯」。</small></div></div>
-    </div>
-    <div class="keys">
-      <kbd>C</kbd><span>開關攝影機</span><kbd>↵</kbd><span>翻譯</span>
-      <kbd>S</kbd><span>朗讀</span><kbd>⌫</kbd><span>刪最後一詞</span>
-      <kbd>Esc</kbd><span>清除</span><kbd>F</kbd><span>展示模式</span>
-    </div>
-    <p class="privacy">攝影機畫面只在這台電腦上處理、不會上傳。使用線上語音朗讀時，句子的文字會傳給 Google 合成語音；
-      連不上網路時自動改用電腦內建的語音。不知道某個詞怎麼比？到「手語字典」點那個詞看示範影片。</p>
-    <button class="btn primary big" data-act="closeGuide" style="width:100%">開始使用</button>
-  </div>
-</div>
-
-<div class="toast" id="toast"></div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
 <audio id="au" style="display:none"></audio>
 
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const store = {
-  get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
-  set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} },
-};
 let S = null, firstTick = true, lastAudio = -1, wantPlay = false, dragging = false;
 let lastErr = '', lastBy = '', histKey = '', vocab = null;
+// 圖示：同一套線條（2.2 粗、圓頭），不用 × ▶ ✓ 這類文字符號
+const IC = {
+  x:     '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+  play:  '<svg class="ic fill" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.8v14.4a1 1 0 0 0 1.5.86l12-7.2a1 1 0 0 0 0-1.72l-12-7.2A1 1 0 0 0 7 4.8z"/></svg>',
+  check: '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
+};
 
 function toast(msg, kind) {
   const t = $('toast');
@@ -864,22 +887,29 @@ const actions = {
   undo:       () => api('/words/pop'),
   clear:      () => api('/clear'),
   reset:      async () => { await api('/settings/reset'); toast('已恢復預設設定'); },
-  present:    togglePresent,
-  help:       () => $('guide').classList.add('on'),
-  closeGuide: () => { $('guide').classList.remove('on'); store.set('guideSeen', '1'); },
+  clearHist:  async () => {
+    if (!confirm('要清除全部翻譯紀錄嗎？清除後無法復原。')) return;
+    await api('/history/clear'); toast('已清除全部翻譯紀錄');
+  },
 };
 document.addEventListener('click', e => {
   const b = e.target.closest('[data-act]');
   if (b && !b.disabled) actions[b.dataset.act]();
   const x = e.target.closest('[data-rm]');
   if (x) api('/words/remove', {index: +x.dataset.rm});
+  const hd = e.target.closest('[data-hdel]');
+  if (hd) {
+    const r = S && S.history[+hd.dataset.hdel];
+    if (r) api('/history/remove', {index: +hd.dataset.hdel, time: r.time, sentence: r.sentence})
+      .then(j => { if (j && j.ok === false) toast('紀錄已變動，請再按一次'); });
+  }
   const say = e.target.closest('[data-say]');
   if (say) { wantPlay = true; api('/speak', {text: say.dataset.say}); }
   const w = e.target.closest('[data-url]');
   if (w && w.dataset.url) window.open(w.dataset.url, '_blank', 'noopener');
   const tab = e.target.closest('[data-tab]');
   if (tab) {
-    document.querySelectorAll('#tabs button').forEach(t => t.classList.toggle('on', t === tab));
+    document.querySelectorAll('#tabs button').forEach(t => { t.classList.toggle('on', t === tab); t.setAttribute('aria-selected', t === tab); });
     document.querySelectorAll('.pane').forEach(p => p.classList.toggle('on', p.id === 'pane-' + tab.dataset.tab));
     if (tab.dataset.tab === 'dict') loadVocab();
   }
@@ -888,27 +918,12 @@ document.addEventListener('click', e => {
 document.addEventListener('keydown', e => {
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) return;
-  if ($('guide').classList.contains('on')) {
-    if (e.key === 'Escape' || e.key === 'Enter') { e.preventDefault(); actions.closeGuide(); }
-    return;
-  }
   const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
-  const map = {c:'cam', Enter:'translate', s:'speak', Backspace:'undo', Escape:'clear', f:'present', '?':'help', h:'help'};
+  const map = {c:'cam', Enter:'translate', s:'speak', Backspace:'undo', Escape:'clear'};
   const name = map[k];
   if (!name) return;
-  if (name === 'clear' && document.body.classList.contains('present')) return;
   e.preventDefault();
   actions[name]();
-});
-
-function togglePresent() {
-  const on = !document.body.classList.contains('present');
-  document.body.classList.toggle('present', on);
-  if (on && document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(() => {});
-  if (!on && document.fullscreenElement) document.exitFullscreen().catch(() => {});
-}
-document.addEventListener('fullscreenchange', () => {
-  if (!document.fullscreenElement) document.body.classList.remove('present');
 });
 
 // 設定：拖動時只更新數字，放開才送出（避免一路狂送）
@@ -921,22 +936,8 @@ for (const id of ['sc', 'sf', 'si']) {
 }
 $('autoSpeak').addEventListener('change', e => api('/settings', {auto_speak: e.target.checked}));
 
-function pill(id, text, kind, title) {
-  const p = $(id);
-  p.className = 'pill ' + kind; p.title = title || text;
-  p.querySelector('span').textContent = text;
-}
-
 function render() {
   const st = S.status;
-  // 頂部狀態
-  pill('pModel', S.model.ready ? `辨識模型 · ${S.model.n} 詞` : '辨識模型未載入', S.model.ready ? 'ok' : 'bad');
-  const llmKind = /載入中|未載入/.test(S.llm) ? 'warn' : /失敗/.test(S.llm) ? 'bad' : 'ok';
-  pill('pLlm', '語義修正 · ' + (/載入中/.test(S.llm) ? '載入中' : /失敗/.test(S.llm) ? '載入失敗' : /Gemini/.test(S.llm) ? '雲端' : '本機'),
-       llmKind, S.llm);
-  pill('pTts', '朗讀 · ' + (/（離線）/.test(S.tts) ? '本機語音' : '線上'),
-       /找不到/.test(S.tts) ? 'warn' : 'ok', S.tts);
-
   // 攝影機按鈕
   $('camBtn').firstChild.textContent = S.camera_on ? '關閉攝影機' : '啟動攝影機';
   $('camBtn').classList.toggle('on', S.camera_on);
@@ -949,12 +950,12 @@ function render() {
   let hint = '', cls = '';
   if (!S.camera_on) hint = '';            // 攝影機沒開時，畫面中央的佔位圖已經有說明
   else if (S.translating) { hint = '翻譯中…'; cls = 'busy'; }
-  else if (S.last_word) { hint = '✓ ' + S.last_word; cls = 'ok'; }
+  else if (S.last_word) { hint = S.last_word; cls = 'ok'; }
   else if (!st.has_hand) hint = '把手放進畫面';
   else if (st.cooldown > 0) hint = '請比下一個詞';
   else if (st.confirm_word) hint = '辨識中…';
   else hint = '比出手語，每個詞之間稍停一下';
-  $('hint').textContent = hint; $('hint').className = 'hint ' + cls;
+  $('hint').innerHTML = (cls === 'ok' ? IC.check + ' ' : '') + esc(hint); $('hint').className = 'hint ' + cls;
 
   const showLive = S.camera_on && st.confirm_word && !S.last_word;
   $('live').classList.toggle('on', !!showLive);
@@ -964,7 +965,7 @@ function render() {
 
   // 這句話
   $('words').innerHTML = S.words.length
-    ? S.words.map((w, i) => `<span class="chip">${esc(w)}<button data-rm="${i}" title="刪掉這個詞">×</button></span>`).join('')
+    ? S.words.map((w, i) => `<span class="chip">${esc(w)}<button data-rm="${i}" title="刪掉「${esc(w)}」" aria-label="刪掉「${esc(w)}」">${IC.x}</button></span>`).join('')
     : '<span class="empty">還沒有詞彙，對著鏡頭比手語</span>';
   const sent = $('sent');
   if (S.translating) { sent.textContent = '翻譯中…'; sent.className = 'sentence placeholder'; }
@@ -978,11 +979,6 @@ function render() {
   $('btnS').disabled = !S.sentence || S.translating;
   $('btnU').disabled = !S.words.length;
   $('btnC').disabled = !S.words.length && !S.sentence;
-
-  // 展示模式的大字幕
-  $('caption').innerHTML = S.sentence
-    ? esc(S.sentence) + (S.words.length ? `<small>${esc(S.words.join(' '))}</small>` : '')
-    : (S.words.length ? esc(S.words.join(' ')) : `<small>${esc(hint || '按 C 啟動攝影機')}</small>`);
 
   // 設定
   if (!dragging) {
@@ -1007,14 +1003,16 @@ function render() {
   }
 
   // 翻譯紀錄：有變才重畫，避免捲動位置跳掉
-  const key = S.history.length + '|' + (S.history[0] ? S.history[0].time + S.history[0].sentence : '');
+  const key = S.history.map(r => r.time + r.sentence).join('\n');   // 刪掉中間某筆也要重畫
   if (key !== histKey) {
     histKey = key;
     $('hist').innerHTML = S.history.length
-      ? S.history.map(r => `<div class="hrow"><time>${esc(r.time)}</time>
+      ? S.history.map((r, i) => `<div class="hrow"><time>${esc(r.time)}</time>
           <div>${esc(r.sentence)}<small>${esc((r.words || []).join(' '))}</small></div>
-          <button data-say="${esc(r.sentence)}" title="再念一次">▶ 重播</button></div>`).join('')
+          <button data-say="${esc(r.sentence)}" title="再念一次" aria-label="再念一次：${esc(r.sentence)}">${IC.play}重播</button>
+          <button class="del" data-hdel="${i}" title="刪除這筆紀錄" aria-label="刪除紀錄：${esc(r.sentence)}">${IC.x}</button></div>`).join('')
       : '<span class="empty">翻譯過的句子會留在這裡</span>';
+    $('histbar').classList.toggle('on', S.history.length > 0);
   }
   firstTick = false;
 }
@@ -1042,7 +1040,6 @@ async function loadVocab() {
 }
 $('q').addEventListener('input', loadVocab);
 
-if (!store.get('guideSeen')) $('guide').classList.add('on');
 tick();
 setInterval(tick, 300);
 </script>
