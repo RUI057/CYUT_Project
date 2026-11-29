@@ -76,7 +76,7 @@ def check_python():
 
 
 # ── 2. 套件 ──────────────────────────────────────────────
-# 訓練只需要這三個；mediapipe / streamlit 是「收集資料」和「網頁」才需要
+# 訓練只需要這三個；mediapipe / fastapi 是「收集資料」和「網頁」才需要
 NEEDED = [("numpy", "numpy>=1.26,<2.0"),
           ("torch", "torch>=2.2.0"),
           ("sklearn", "scikit-learn>=1.4.0")]
@@ -128,7 +128,7 @@ def check_packages(auto_yes=False):
 # ── 3. 資料 ──────────────────────────────────────────────
 def check_data():
     from src.vocab import get_all_labels
-    from src.features import HANDS_DIM, FEAT_DIM
+    from src.trainer import VALID_DIMS
     import numpy as np
 
     data_dir = ROOT / "dynamic_dataset"
@@ -147,7 +147,7 @@ def check_data():
             except Exception:
                 bad += 1
                 continue
-            if len(shape) == 2 and shape[0] == 30 and shape[1] in (HANDS_DIM, FEAT_DIM):
+            if len(shape) == 2 and shape[0] == 30 and shape[1] in VALID_DIMS:
                 counts[label] += 1
             else:
                 bad += 1
@@ -177,58 +177,25 @@ def check_data():
 
 # ── 4. 訓練 ──────────────────────────────────────────────
 def run_training(quick, epochs, folds, out_path=None):
-    import numpy as np
-    from src.trainer import (load_dataset, cross_validate, train_full,
-                             confusion_pairs, full_report, DEVICE, SEQ_LEN)
-    from src.features import FEAT_DIM
-    from src.model import GestureLSTM
-    import pickle
-
-    print(f"\n運算裝置：{DEVICE}"
-          + ("（GPU 加速）" if str(DEVICE) != "cpu" else "（CPU，速度較慢是正常的）"))
-
-    X, y, groups, classes = load_dataset()
-    n_class = len(classes)
-    factory = lambda: GestureLSTM(feat_dim=FEAT_DIM, num_classes=n_class).to(DEVICE)
-    n_param = sum(p.numel() for p in factory().parameters())
-    print(f"模型：Bi-LSTM  參數量 {n_param:,}  特徵維度 {FEAT_DIM}")
+    """交給 train_model.py（卷積＋Bi-LSTM、速度特徵、3 個模型集成）；這裡只負責轉參數。"""
+    cmd = [sys.executable, str(ROOT / "train_model.py"),
+           "--epochs", str(epochs), "--folds", str(folds)]
+    if quick:
+        cmd.append("--quick")
+        print(f"\n快速模式：跳過交叉驗證，直接用全部資料訓練 {epochs} epoch")
+    if out_path:
+        cmd += ["--out", str(out_path)]
 
     t0 = time.time()
-    cv_mean = cv_std = 0.0
+    r = subprocess.run(cmd, cwd=str(ROOT))
+    if r.returncode != 0:
+        raise RuntimeError(f"train_model.py 結束代碼 {r.returncode}")
 
-    if quick:
-        print(f"\n快速模式：跳過交叉驗證，直接用全部資料訓練 {epochs} epoch")
-    else:
-        title(f"步驟 1/2　交叉驗證（{folds}-fold，用來估算真實準確率）")
-        fold_accs, agg_true, agg_pred = cross_validate(
-            factory, X, y, groups, n_class, n_folds=folds, epochs=epochs)
-        cv_mean, cv_std = float(np.mean(fold_accs)), float(np.std(fold_accs))
-        print(f"\n交叉驗證準確率：{cv_mean:.1%} ± {cv_std:.1%}")
-        print("\n[分類報告]")
-        full_report(agg_true, agg_pred, classes)
-        confusion_pairs(agg_true, agg_pred, classes)
-        title("步驟 2/2　用全部資料訓練最終模型")
-
-    state = train_full(factory, X, y, n_class, epochs=epochs)
-
-    out = Path(out_path) if out_path else ROOT / "data" / "model.pkl"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    with open(out, "wb") as f:
-        pickle.dump({"model_state": state, "classes": classes, "seq_len": SEQ_LEN,
-                     "feat_dim": FEAT_DIM, "hidden": 128, "num_layers": 2,
-                     "cv_acc_mean": cv_mean, "cv_acc_std": cv_std}, f)
-
-    mins = (time.time() - t0) / 60
     title("訓練完成 ✅")
-    print(f"模型已存到：{out}")
-    print(f"詞彙數：{n_class}　訓練資料：{len(X)} 筆　耗時：{mins:.1f} 分鐘")
-    if not quick:
-        print(f"交叉驗證準確率：{cv_mean:.1%} ± {cv_std:.1%}")
-    else:
-        print("（快速模式沒有準確率數字，想知道請跑完整模式）")
+    print(f"耗時：{(time.time() - t0) / 60:.1f} 分鐘")
     print("\n接下來可以：")
     print("  python test_model.py        用攝影機測試辨識")
-    print("  streamlit run app.py        開啟翻譯網頁")
+    print("  雙擊「翻譯.command」        開啟翻譯網頁")
 
 
 def main():
